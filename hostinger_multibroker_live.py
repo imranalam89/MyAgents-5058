@@ -54,7 +54,7 @@ TG_DIVIDER = "────────────────────"
 
 PAIRS = ("XAUTUSD", "BTCUSD", "ETHUSD")
 BROKER_TYPES = ("DELTA", "PICKMYTRADE", "WEBHOOK", "MT5_API", "TRADOVATE_API")
-SIZING_MODES = ("FIXED_LOT", "RISK_USD")
+SIZING_MODES = ("FIXED_LOT", "RISK_USD", "MAX_RISK_USD")
 DELTA_ENTRY_MODES = ("MAKER_CHASER", "MARKET")
 IST_OFFSET = timedelta(hours=5, minutes=30)
 
@@ -559,6 +559,25 @@ class MultiBrokerAccountClient:
         self.wallet_balance_usd = float(raw_bal) if raw_bal is not None else default_bal
         self.free_margin_usd = float(raw_free) if raw_free is not None else self.wallet_balance_usd
         self.last_balance_ts = 0.0
+
+    def get_effective_sl_pts(self, canonical_sym: str, sl_dist: float, ref_px: float = 0.0) -> float:
+        """Returns the actual SL distance (in raw price points) placed on the target broker."""
+        base_sl = max(float(sl_dist or 0.0), 1e-6)
+        if self.broker_type == "PICKMYTRADE":
+            if self.sl_mode == "POINTS_BUFFER":
+                return max(base_sl + float(self.sl_buffer_pts), 1e-6)
+            if self.sl_mode == "FIXED_POINTS":
+                return max(float(self.fixed_sl_pts) if self.fixed_sl_pts > 0 else base_sl, 1e-6)
+            if self.sl_mode == "TEMPLATE_RAW":
+                if self.pickmytrade_template_json:
+                    try:
+                        tpl = json.loads(self.pickmytrade_template_json)
+                        if isinstance(tpl, dict) and float(tpl.get("dollar_sl") or 0.0) > 0:
+                            return float(tpl["dollar_sl"])
+                    except Exception:
+                        pass
+                return max(float(self.fixed_sl_pts) if self.fixed_sl_pts > 0 else base_sl, 1e-6)
+        return base_sl
 
     @property
     def is_live_authenticated(self) -> bool:
@@ -4039,6 +4058,19 @@ class UnifiedStrategyEngine:
             lot_size = spec["lot_size"]
             if acct.sizing_mode == "FIXED_LOT":
                 lots = max(1, int(round(float(pcfg.get("lots", 100)))))
+            elif acct.sizing_mode == "MAX_RISK_USD":
+                in_est = spec["maker_fee"] if acct.entry_order_mode == "MAKER_CHASER" else spec["taker_fee"]
+                eff_sl = sl_dist + (in_est + spec["taker_fee"]) * DELTA_GST_MULT * entry_px
+                risk_per_lot = max(eff_sl * lot_size, 1e-6)
+                lots = int(math.floor((acct.risk_usd + 1e-9) / risk_per_lot))
+                if lots < 1:
+                    return 0, 0.0, 0.0
+                if acct.liq_guard and entry_px > 0 and acct.leverage > 1 and acct.free_margin_usd > 0:
+                    safe_notional = acct.free_margin_usd * float(acct.leverage) * 0.92
+                    max_safe_lots = int(safe_notional / max(entry_px * lot_size, 1e-6))
+                    lots = min(lots, max_safe_lots)
+                    if lots < 1:
+                        return 0, 0.0, 0.0
             else:
                 in_est = spec["maker_fee"] if acct.entry_order_mode == "MAKER_CHASER" else spec["taker_fee"]
                 eff_sl = sl_dist + (in_est + spec["taker_fee"]) * DELTA_GST_MULT * entry_px
@@ -4052,8 +4084,9 @@ class UnifiedStrategyEngine:
             margin_usd = round((unit_qty * entry_px) / float(max(acct.leverage, 1)), 2)
             return lots, unit_qty, margin_usd
 
-        # Non-Delta Multi-Broker Sizing (FIXED_LOT default or RISK_USD auto-calc)
+        # Non-Delta Multi-Broker Sizing (FIXED_LOT, MAX_RISK_USD strict floor, or RISK_USD nearest)
         pv = float(pcfg.get("point_value", 1.0))
+        eff_sl_pts = acct.get_effective_sl_pts(symbol, sl_dist, entry_px)
         if acct.sizing_mode == "FIXED_LOT":
             raw_lots = float(pcfg.get("lots", 1.0))
             if acct.broker_type == "MT5_API":
@@ -4062,8 +4095,19 @@ class UnifiedStrategyEngine:
                 lots = max(1, int(round(raw_lots)))
             else:
                 lots = max(1, int(round(raw_lots))) if raw_lots >= 1.0 and abs(raw_lots - round(raw_lots)) < 1e-6 else max(0.01, round(raw_lots, 2))
+        elif acct.sizing_mode == "MAX_RISK_USD":
+            # Strict floor: total SL dollar loss (lots * eff_sl_pts * pv) NEVER exceeds acct.risk_usd!
+            raw_max = (acct.risk_usd + 1e-9) / max(eff_sl_pts * pv, 1e-6)
+            if acct.broker_type == "MT5_API":
+                lots = round(math.floor(raw_max * 100.0) / 100.0, 2)
+                if lots < 0.01:
+                    return 0, 0.0, 0.0
+            else:
+                lots = int(math.floor(raw_max))
+                if lots < 1:
+                    return 0, 0.0, 0.0
         else:
-            raw = acct.risk_usd / max(sl_dist * pv, 1e-6)
+            raw = acct.risk_usd / max(eff_sl_pts * pv, 1e-6)
             if acct.broker_type == "MT5_API":
                 lots = max(0.01, round(raw, 2))
             else:
@@ -4167,6 +4211,14 @@ class UnifiedStrategyEngine:
                 return
             lots, unit_qty, margin_usd = self.compute_account_lots(acct, symbol, ref_px, sl_dist)
             b_sym = pcfg["symbol"]
+            if float(lots) <= 0:
+                eff_sl_skip = acct.get_effective_sl_pts(symbol, sl_dist, ref_px)
+                one_lot_risk = round(eff_sl_skip * float(pcfg.get("point_value", 1.0)), 2)
+                HUB.record_dispatch_log(
+                    acct, "SKIP_MAX_RISK", b_sym, 0.0, False, 0,
+                    f"Skipped: 1 lot SL (${one_lot_risk:.2f} @ {eff_sl_skip:.2f} pts) > Max Risk ${acct.risk_usd:.2f}"
+                )
+                return
 
             entry_is_maker = False
             if acct.broker_type == "DELTA":
@@ -5828,25 +5880,38 @@ class UnifiedJournalHTTPHandler(SimpleHTTPRequestHandler):
             if client.broker_type in ("PICKMYTRADE", "WEBHOOK"):
                 pcfg = client.get_pair_cfg("XAUTUSD")
                 ref_px = HUB.markets["XAUTUSD"].last_price or 4120.0
+                sample_sl = 9.0 if client.sizing_mode == "MAX_RISK_USD" else 5.0
+                test_lots, _, _ = ENGINE.compute_account_lots(client, "XAUTUSD", ref_px, sample_sl)
+                if float(test_lots) <= 0:
+                    eff_sl_t = client.get_effective_sl_pts("XAUTUSD", sample_sl, ref_px)
+                    one_rk = round(eff_sl_t * float(pcfg.get("point_value", 10.0)), 2)
+                    self._send_json({
+                        "success": False,
+                        "error": f"At {eff_sl_t:.2f} pts SL, 1 lot of {pcfg['symbol']} risks ${one_rk:.2f}, which exceeds your Max Risk (${client.risk_usd:.2f}). Increase Max Risk or reduce SL/Buffer.",
+                    })
+                    return
                 if client.broker_type == "PICKMYTRADE":
-                    sample = client.build_pickmytrade_payload("OPEN", "XAUTUSD", "LONG", pcfg["lots"], ref_px, 5.0, 15.0, "TEST")
+                    sample = client.build_pickmytrade_payload("OPEN", "XAUTUSD", "LONG", test_lots, ref_px, sample_sl, 18.0, "TEST")
                 else:
-                    sample = client.build_generic_webhook_payload("OPEN", "XAUTUSD", "LONG", pcfg["lots"], ref_px, 5.0, 15.0, -5.0, "TEST")
+                    sample = client.build_generic_webhook_payload("OPEN", "XAUTUSD", "LONG", test_lots, ref_px, sample_sl, 18.0, -sample_sl, "TEST")
                 if not client.webhook_url:
                     self._send_json({"success": False, "error": "Enter a valid Webhook URL first", "sample_payload": sample})
                     return
                 if not bool(body.get("send_ping", False)):
+                    eff_sl_t = client.get_effective_sl_pts("XAUTUSD", sample_sl, ref_px)
+                    tot_rk = round(float(test_lots) * eff_sl_t * float(pcfg.get("point_value", 10.0)), 2)
+                    rk_note = f" [Max Risk ${client.risk_usd:.0f} → {fmt_qty_json(test_lots)}x {pcfg['symbol']} = ${tot_rk:.0f} SL @ {eff_sl_t:.1f}pts]" if client.sizing_mode == "MAX_RISK_USD" else ""
                     self._send_json({
                         "success": True,
                         "preview_only": True,
-                        "message": f"Payload validated for {client.broker_type} ({pcfg['symbol']} x {pcfg['lots']}). Enable 'Send Live Ping' to fire HTTP POST.",
+                        "message": f"Payload validated for {client.broker_type} ({pcfg['symbol']} x {fmt_qty_json(test_lots)}){rk_note}. Enable 'Send Live Ping' to fire HTTP POST.",
                         "sample_payload": sample,
                     })
                     return
                 ping_payload = sample if client.broker_type == "WEBHOOK" else {**sample, "test_ping": True}
                 res = client.post_webhook_json(client.webhook_url, ping_payload, secret=client.webhook_secret)
                 HUB.record_dispatch_log(
-                    client, "TEST_PING", pcfg["symbol"], pcfg["lots"],
+                    client, "TEST_PING", pcfg["symbol"], float(test_lots),
                     bool(res.get("success")), int(res.get("http_code", 0)),
                     res.get("error") or res.get("response") or "Webhook Ping",
                 )
@@ -5948,7 +6013,8 @@ class UnifiedJournalHTTPHandler(SimpleHTTPRequestHandler):
                 return
             with HUB.lock:
                 for a in HUB.accounts:
-                    a.risk_usd = amt
+                    if a.sizing_mode == "RISK_USD":
+                        a.risk_usd = amt
                 HUB.save_runtime_config()
             self._send_json({"success": True})
             return

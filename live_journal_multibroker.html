@@ -1088,9 +1088,10 @@
           </div>
           <div>
             <label for="acctSizingMode" class="field-lbl">Position Sizing Mode</label>
-            <select id="acctSizingMode" class="select-dark mono" style="width:100%;" onchange="onSizingModeChange()">
+            <select id="acctSizingMode" class="select-dark mono" style="width:100%;" onchange="onSizingModeChange(true)">
               <option value="FIXED_LOT">FIXED LOT / CONTRACTS (Set per Pair below)</option>
-              <option value="RISK_USD">FIXED RISK ($) (Auto-calc from SL Distance)</option>
+              <option value="MAX_RISK_USD">MAX RISK PER TRADE ($) (Strict Floor &mdash; Never Exceeds Cap)</option>
+              <option value="RISK_USD">TARGET FIXED RISK ($) (Nearest Lot Rounding)</option>
             </select>
           </div>
           <div>
@@ -1299,27 +1300,36 @@
           </div>
         </div>
 
-        <!-- Fixed USD Risk Section (Visible when RISK_USD is selected) -->
-        <div id="acctRiskSection" class="subcard" style="padding:10px 12px;">
-          <span class="field-lbl" style="margin-bottom:4px;">Fixed Risk Per Trade ($) &mdash; Auto-Scaled by SL Distance &amp; $/Point</span>
+        <!-- Fixed / Max USD Risk Section (Visible when MAX_RISK_USD or RISK_USD is selected) -->
+        <div id="acctRiskSection" class="subcard" style="padding:10px 12px; border-color:rgba(6,182,212,0.40);">
+          <span class="field-lbl" id="acctRiskSectionTitle" style="margin-bottom:6px; color:#67e8f9;">Max Risk Per Trade ($) &mdash; Strict Floor (SL Loss Never Exceeds Cap)</span>
           <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
-            <button type="button" class="btn btn-xs" onclick="setAcctRiskInput(1)">$1</button>
-            <button type="button" class="btn btn-xs" onclick="setAcctRiskInput(2)">$2</button>
-            <button type="button" class="btn btn-xs" onclick="setAcctRiskInput(3)">$3</button>
             <button type="button" class="btn btn-xs" onclick="setAcctRiskInput(5)">$5</button>
             <button type="button" class="btn btn-xs" onclick="setAcctRiskInput(10)">$10</button>
-            <button type="button" class="btn btn-xs" onclick="setAcctRiskInput(20)">$20</button>
             <button type="button" class="btn btn-xs" onclick="setAcctRiskInput(50)">$50</button>
             <button type="button" class="btn btn-xs" onclick="setAcctRiskInput(100)">$100</button>
-            <input type="number" id="acctRiskUsd" class="input-dark mono" style="width:110px;" min="0.5" max="10000" step="0.5" value="5" />
+            <button type="button" class="btn btn-xs" onclick="setAcctRiskInput(150)">$150</button>
+            <button type="button" class="btn btn-xs" onclick="setAcctRiskInput(200)">$200</button>
+            <button type="button" class="btn btn-xs" onclick="setAcctRiskInput(250)">$250</button>
+            <button type="button" class="btn btn-cyan btn-xs" onclick="setAcctRiskInput(300)">$300</button>
+            <button type="button" class="btn btn-xs" onclick="setAcctRiskInput(500)">$500</button>
+            <button type="button" class="btn btn-xs" onclick="setAcctRiskInput(1000)">$1000</button>
+            <input type="number" id="acctRiskUsd" class="input-dark mono" style="width:120px; border-color:rgba(6,182,212,0.55);" min="0.5" max="50000" step="0.5" value="300" oninput="updateMaxRiskMathPreview(); updateLivePayloadPreview();" />
           </div>
+          <div id="maxRiskMathBox" class="mono" style="margin-top:8px; padding:8px 10px; background:rgba(5,8,17,0.72); border:1px solid rgba(148,163,184,0.16); border-radius:6px; font-size:11px; color:var(--text-secondary); line-height:1.55;"></div>
         </div>
 
         <!-- Per-Account Pair Symbol & Fixed Lot Matrix -->
         <div class="subcard" style="padding:10px 12px;">
-          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-            <span class="field-lbl" style="margin:0;">Per-Pair Ticker, Fixed Lots &amp; Distance Math</span>
-            <span class="mono text-muted" style="font-size:10.5px;">Example: MT5 GOLD = 0.01 ($100/pt) &bull; MGCZ6 = 1 ($10/pt)</span>
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:6px;">
+            <div>
+              <span class="field-lbl" style="margin:0;">Per-Pair Ticker, Sizing &amp; Point Value Math</span>
+              <span class="mono text-muted" style="font-size:10.5px;">Example: MGC1! = $10/pt &bull; GC1! = $100/pt &bull; MT5 GOLD = $100/pt (1.00 lot)</span>
+            </div>
+            <div style="display:flex; gap:6px; align-items:center;">
+              <button type="button" id="btnQuickFixedLot" class="btn btn-xs" onclick="quickSwitchSizingMode('FIXED_LOT')">Use Fixed Lots</button>
+              <button type="button" id="btnQuickMaxRisk" class="btn btn-cyan btn-xs" onclick="quickSwitchSizingMode('MAX_RISK_USD')">&#128737; Use Max $ Risk / Trade</button>
+            </div>
           </div>
           <div class="table-wrap">
             <table class="pair-matrix-table">
@@ -1738,7 +1748,9 @@
         if (selAcct) {
           const szInfo = selAcct.sizing_mode === 'FIXED_LOT'
             ? 'Fixed Lots/Pair'
-            : `Risk $${Number(selAcct.risk_usd || 5).toFixed(2)}`;
+            : (selAcct.sizing_mode === 'MAX_RISK_USD'
+                ? `Max Risk ≤ $${Number(selAcct.risk_usd || 300).toFixed(2)}`
+                : `Risk $${Number(selAcct.risk_usd || 5).toFixed(2)}`);
           document.getElementById('kpiPosLabel').textContent = `${selAcct.label} (${selAcct.broker_type || 'DELTA'})`;
           document.getElementById('kpiActivePos').textContent = fmtUsd(selAcct.wallet_balance_usd, false);
           document.getElementById('kpiLevSub').textContent = `Free: ${fmtUsd(selAcct.free_margin_usd, false)} · ${szInfo} · ${openPos.length} Open`;
@@ -2361,7 +2373,9 @@
 
         const sizingText = a.sizing_mode === 'FIXED_LOT'
           ? '<span class="tag-pill cyan">FIXED LOT</span>'
-          : `<span class="text-cyan">$${Number(a.risk_usd || 0).toFixed(2)} RISK</span>`;
+          : (a.sizing_mode === 'MAX_RISK_USD'
+              ? `<span class="tag-pill gold">MAX ≤ $${Number(a.risk_usd || 0).toFixed(0)}</span>`
+              : `<span class="text-cyan">$${Number(a.risk_usd || 0).toFixed(2)} RISK</span>`);
         const extraBadge = a.broker_type === 'MT5_API'
           ? ` <span class="tag-pill ${a.bridge_online ? 'green' : 'gold'}">${a.bridge_online ? 'EA ONLINE' : 'BRIDGE WAIT'}</span>`
           : (a.broker_type === 'DELTA' ? ` <span class="tag-pill">${escHtml(a.entry_order_mode || 'MAKER_CHASER')}</span>` : '');
@@ -2779,6 +2793,64 @@
     // Account Modal Controls
     function setAcctRiskInput(val) {
       document.getElementById('acctRiskUsd').value = val;
+      updateMaxRiskMathPreview();
+      updateLivePayloadPreview();
+    }
+
+    function quickSwitchSizingMode(mode) {
+      const sel = document.getElementById('acctSizingMode');
+      if (!sel) return;
+      sel.value = mode;
+      const btype = document.getElementById('acctBrokerType').value;
+      const rkEl = document.getElementById('acctRiskUsd');
+      if (mode === 'MAX_RISK_USD' && rkEl && Number(rkEl.value || 0) <= 10 && btype !== 'DELTA') {
+        rkEl.value = 300;
+      }
+      onSizingModeChange(true);
+      updateLivePayloadPreview();
+    }
+
+    function updateMaxRiskMathPreview() {
+      const box = document.getElementById('maxRiskMathBox');
+      if (!box) return;
+      const sm = document.getElementById('acctSizingMode').value;
+      const btype = document.getElementById('acctBrokerType').value;
+      const maxRk = Math.max(0.5, Number(document.getElementById('acctRiskUsd')?.value || 300));
+      const sym = (document.getElementById('pairSym_XAUTUSD')?.value || 'MGC1!').trim() || 'MGC1!';
+      const pv = Math.max(0.001, Number(document.getElementById('pairPv_XAUTUSD')?.value || 10));
+      const pmtSlMode = document.getElementById('acctPmtSlMode')?.value || 'POINTS_BUFFER';
+      const buf = (btype === 'PICKMYTRADE' && pmtSlMode === 'POINTS_BUFFER')
+        ? Math.max(0, Number(document.getElementById('acctPmtSlBuffer')?.value || 0))
+        : 0;
+
+      if (sm !== 'MAX_RISK_USD') {
+        box.innerHTML = `<span class="text-muted">Nearest-lot mode: rounds <code>Risk / (SL_Pts × $/Pt)</code> to nearest contract (minimum 1 lot). Choose <strong>MAX RISK PER TRADE ($)</strong> above if you want strict floor capping that never exceeds your risk cap.</span>`;
+        return;
+      }
+
+      const calcFor = (totSlPts) => {
+        const oneLot = totSlPts * pv;
+        const lots = btype === 'MT5_API'
+          ? Math.floor(((maxRk + 1e-9) / oneLot) * 100) / 100
+          : Math.floor((maxRk + 1e-9) / oneLot);
+        const totLoss = lots * oneLot;
+        return { lots, oneLot, totLoss };
+      };
+      const ex9 = calcFor(9), ex12 = calcFor(12), ex16 = calcFor(16);
+      const bufNote = (btype === 'PICKMYTRADE' && pmtSlMode === 'POINTS_BUFFER')
+        ? ` · PickMyTrade Dynamic SL Buffer: <strong>+${buf} pts</strong> (set Buffer to <code>0</code> for raw strategy SL)`
+        : (btype === 'PICKMYTRADE' && (pmtSlMode === 'FIXED_POINTS' || pmtSlMode === 'TEMPLATE_RAW')
+            ? ` · <span class="text-gold">Tip: Set PickMyTrade SL Mode to <strong>DYNAMIC STRATEGY SL + BUFFER</strong> so SL varies per trade!</span>`
+            : '');
+
+      box.innerHTML =
+        `<div><strong class="text-emerald">&#10003; Strict Floor Formula (${escHtml(sym)} @ $${pv}/pt):</strong> <code>Contracts = floor($${maxRk.toFixed(0)} / (Total_SL_Pts × $${pv}))</code> — <strong>NEVER exceeds $${maxRk.toFixed(0)}</strong>${bufNote}</div>` +
+        `<div style="margin-top:4px; color:#cbd5e1;">` +
+        `&bull; Total SL <strong>9 pts</strong> ($${ex9.oneLot.toFixed(0)}/lot) &rarr; <strong class="text-cyan">${ex9.lots} ${escHtml(sym)}</strong> ($${ex9.totLoss.toFixed(0)} SL)` +
+        ` &nbsp;|&nbsp; SL <strong>12 pts</strong> ($${ex12.oneLot.toFixed(0)}/lot) &rarr; <strong class="text-cyan">${ex12.lots} ${escHtml(sym)}</strong> ($${ex12.totLoss.toFixed(0)} SL)` +
+        ` &nbsp;|&nbsp; SL <strong>16 pts</strong> ($${ex16.oneLot.toFixed(0)}/lot) &rarr; <strong class="text-cyan">${ex16.lots} ${escHtml(sym)}</strong> ($${ex16.totLoss.toFixed(0)} SL)` +
+        ` &nbsp;|&nbsp; If 1 lot SL &gt; $${maxRk.toFixed(0)} &rarr; <strong class="text-rose">0 lots (Trade Safely Skipped)</strong>` +
+        `</div>`;
     }
 
     function populatePairMatrix(pairConfigs) {
@@ -2842,9 +2914,48 @@
       updateLivePayloadPreview();
     }
 
-    function onSizingModeChange() {
+    function onSizingModeChange(userInitiated = false) {
       const sm = document.getElementById('acctSizingMode').value;
-      document.getElementById('acctRiskSection').classList.toggle('hidden', sm !== 'RISK_USD');
+      const btype = document.getElementById('acctBrokerType').value;
+      const isRisk = (sm === 'RISK_USD' || sm === 'MAX_RISK_USD');
+      document.getElementById('acctRiskSection').classList.toggle('hidden', !isRisk);
+
+      const titleEl = document.getElementById('acctRiskSectionTitle');
+      if (titleEl) {
+        titleEl.innerHTML = sm === 'MAX_RISK_USD'
+          ? 'Max Risk Per Trade ($) &mdash; Strict Contract Floor (SL Loss Will NEVER Exceed This Cap)'
+          : 'Fixed Risk Per Trade ($) &mdash; Auto-Scaled by SL Distance &amp; $/Point';
+      }
+
+      // Highlight active quick-mode button above Per-Pair Matrix
+      const btnFix = document.getElementById('btnQuickFixedLot');
+      const btnMax = document.getElementById('btnQuickMaxRisk');
+      if (btnFix) btnFix.classList.toggle('btn-cyan', sm === 'FIXED_LOT');
+      if (btnMax) btnMax.classList.toggle('btn-cyan', sm === 'MAX_RISK_USD');
+
+      // Dim Fixed Lots inputs when auto-sizing by risk so user knows contracts are auto-computed
+      PAIRS.forEach(sym => {
+        const lotInput = document.getElementById(`pairLots_${sym}`);
+        if (lotInput) {
+          lotInput.disabled = isRisk;
+          lotInput.style.opacity = isRisk ? '0.45' : '1';
+          lotInput.title = isRisk ? 'Auto-calculated per trade from SL distance & Max Risk ($)' : 'Fixed contracts/lots per trade';
+        }
+      });
+
+      // When user switches PickMyTrade to MAX_RISK_USD, auto-select Dynamic Strategy SL + 0 Buffer so SL scales per trade
+      if (userInitiated && sm === 'MAX_RISK_USD' && btype === 'PICKMYTRADE') {
+        const pmtSlEl = document.getElementById('acctPmtSlMode');
+        if (pmtSlEl && (pmtSlEl.value === 'FIXED_POINTS' || pmtSlEl.value === 'TEMPLATE_RAW')) {
+          pmtSlEl.value = 'POINTS_BUFFER';
+          const bufEl = document.getElementById('acctPmtSlBuffer');
+          if (bufEl) bufEl.value = 0;
+        }
+        const rkEl = document.getElementById('acctRiskUsd');
+        if (rkEl && Number(rkEl.value || 0) <= 10) rkEl.value = 300;
+      }
+
+      updateMaxRiskMathPreview();
     }
 
     function onWebhookPresetChange() {
@@ -2964,7 +3075,11 @@
         } else if (obj.account_id && document.getElementById('acctPmtAcctId')) {
           document.getElementById('acctPmtAcctId').value = String(obj.account_id);
         }
-        document.getElementById('acctPmtSlMode').value = 'TEMPLATE_RAW';
+        if (document.getElementById('acctSizingMode')?.value === 'MAX_RISK_USD') {
+          document.getElementById('acctPmtSlMode').value = 'POINTS_BUFFER';
+        } else {
+          document.getElementById('acctPmtSlMode').value = 'TEMPLATE_RAW';
+        }
         if (statusEl) {
           statusEl.className = 'mono text-emerald';
           statusEl.textContent = `✓ Imported PickMyTrade V2 JSON (${obj.symbol || 'MGC1!'}, SL=${obj.dollar_sl || 0} pts, TP=${obj.dollar_tp || 0} pts)`;
@@ -2995,11 +3110,26 @@
       const lotsEl = document.getElementById('pairLots_XAUTUSD');
       const pvEl = document.getElementById('pairPv_XAUTUSD');
       const sym = (symEl ? symEl.value.trim() : 'MGC1!') || 'MGC1!';
-      const qty = Number(lotsEl ? lotsEl.value : 1) || 1;
       const pv = Number(pvEl ? pvEl.value : 10) || 10;
       const refPx = Number((state.tickers.XAUTUSD || {}).price || 4120.0);
-      const slDist = 5.0;
-      const tpDist = 15.0;
+      const sm = document.getElementById('acctSizingMode').value;
+      const maxRk = Math.max(0.5, Number(document.getElementById('acctRiskUsd')?.value || 300));
+      const slDist = sm === 'MAX_RISK_USD' ? 9.0 : 5.0;
+      const tpDist = sm === 'MAX_RISK_USD' ? 18.0 : 15.0;
+
+      let qty = Number(lotsEl ? lotsEl.value : 1) || 1;
+      if (sm === 'MAX_RISK_USD' || sm === 'RISK_USD') {
+        let effSl = slDist;
+        if (btype === 'PICKMYTRADE') {
+          const slm = document.getElementById('acctPmtSlMode').value;
+          if (slm === 'POINTS_BUFFER') effSl = slDist + Math.max(0, Number(document.getElementById('acctPmtSlBuffer').value || 0));
+          else if (slm === 'FIXED_POINTS' || slm === 'TEMPLATE_RAW') effSl = Math.max(0.1, Number(document.getElementById('acctPmtFixedSl').value || 20));
+        }
+        qty = sm === 'MAX_RISK_USD'
+          ? Math.floor((maxRk + 1e-9) / Math.max(effSl * pv, 1e-6))
+          : Math.max(1, Math.round(maxRk / Math.max(effSl * pv, 1e-6)));
+      }
+      updateMaxRiskMathPreview();
 
       if (btype === 'PICKMYTRADE') {
         const slMode = document.getElementById('acctPmtSlMode').value;
