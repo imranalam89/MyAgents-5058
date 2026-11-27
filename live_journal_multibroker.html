@@ -3259,10 +3259,13 @@
       document.getElementById('acctMode').value = a ? a.mode : 'LIVE';
       document.getElementById('acctSizingMode').value = a ? (a.sizing_mode || 'RISK_USD') : (btype === 'DELTA' ? 'RISK_USD' : 'FIXED_LOT');
       document.getElementById('acctRiskUsd').value = a ? (a.risk_usd || 5) : 5;
-      if (document.getElementById('acctWalletBalance')) {
-        document.getElementById('acctWalletBalance').value = a
+      const balInputEl = document.getElementById('acctWalletBalance');
+      if (balInputEl) {
+        const initBal = a
           ? Number(a.wallet_balance_usd ?? 100)
           : ((btype === 'PICKMYTRADE' || btype === 'TRADOVATE_API') ? 50000 : 100);
+        balInputEl.value = initBal;
+        balInputEl.dataset.origBalance = a ? String(initBal) : '';
       }
       document.getElementById('acctIsDefault').checked = a ? Boolean(a.is_default) : false;
 
@@ -3351,7 +3354,11 @@
         };
       });
 
-      const balVal = Number(document.getElementById('acctWalletBalance')?.value || 100);
+      const balEl = document.getElementById('acctWalletBalance');
+      const balVal = Number(balEl?.value || 100);
+      const isEditing = Boolean(document.getElementById('acctEditId').value);
+      const origBalStr = balEl?.dataset?.origBalance ?? '';
+      const balanceEdited = !isEditing || (origBalStr !== '' && Math.abs(balVal - Number(origBalStr)) > 0.005);
       const payload = {
         id: document.getElementById('acctEditId').value || undefined,
         label: document.getElementById('acctLabel').value.trim(),
@@ -3359,12 +3366,15 @@
         mode: document.getElementById('acctMode').value,
         sizing_mode: document.getElementById('acctSizingMode').value,
         risk_usd: Number(document.getElementById('acctRiskUsd').value || 5),
-        wallet_balance_usd: balVal,
-        free_margin_usd: balVal,
+        balance_edited: balanceEdited,
         enabled_pairs,
         pair_configs,
         is_default: document.getElementById('acctIsDefault').checked
       };
+      if (balanceEdited) {
+        payload.wallet_balance_usd = balVal;
+        payload.free_margin_usd = balVal;
+      }
 
       if (btype === 'DELTA') {
         payload.delta_account_id = document.getElementById('acctDeltaId').value.trim();

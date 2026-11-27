@@ -102,9 +102,25 @@ PAIR_SPECS: Dict[str, Dict[str, Any]] = {
         "max_spread": 0.75,
         "sl_min": 11.0,
         "sl_max": 34.0,
-        "post_loss_cd_secs": 0,
+        "post_loss_cd_secs": 900,
     },
 }
+
+GOLD_MAX_DAILY_TRADES = 9
+GOLD_MAX_DAILY_LOSS_BASE_USD = 16.0
+
+
+def cme_gold_entry_ok(dow: int, hm_utc: int) -> bool:
+    """Exact CME/Prop Gold entry hours from backtest_gold_prop_accounts.cme_entry_ok."""
+    if dow == 5:
+        return False
+    if dow == 6 and hm_utc < (22 * 60 + 15):
+        return False
+    if dow == 4 and hm_utc > (20 * 60 + 30):
+        return False
+    if (20 * 60 + 50) <= hm_utc < (22 * 60 + 10):
+        return False
+    return True
 
 DEFAULT_PAIR_CONFIGS_BY_BROKER: Dict[str, Dict[str, Dict[str, Any]]] = {
     "DELTA": {
@@ -855,13 +871,27 @@ class MultiBrokerAccountClient:
                 if st in ("cancelled", "rejected"):
                     break
 
-        # Cancel remaining resting order and market-fill any remainder so no trade is missed
+        # Cancel remaining resting order, re-check final fill state to prevent cancel-race double fills,
+        # then market-fill ONLY the true unfilled remainder so zero setups are missed or double-sized.
         self.request("DELETE", "/v2/orders", {"id": oid, "product_id": pid}, tag=f"CANCEL_ENT_{symbol}")
+        final_chk = self.request("GET", f"/v2/orders/{oid}", tag=f"FINAL_CHK_ENT_{symbol}")
+        if final_chk.get("success") and isinstance(final_chk.get("result"), dict):
+            o_fin = final_chk["result"]
+            unfilled_fin = int(round(float(o_fin.get("unfilled_size", max(0, int_lots - filled_lots)) or 0)))
+            filled_lots = max(filled_lots, max(0, int_lots - unfilled_fin))
+            avg_fin = o_fin.get("average_fill_price") or o_fin.get("limit_price")
+            if avg_fin:
+                try:
+                    fill_px_lim = float(avg_fin)
+                except Exception:
+                    pass
+
         rem_lots = max(0, int_lots - filled_lots)
         if rem_lots <= 0:
             return {
                 "success": True,
                 "entry_is_maker": True,
+                "maker_frac": 1.0,
                 "maker_lots": int_lots,
                 "taker_lots": 0,
                 "result": {"id": oid, "average_fill_price": str(round(fill_px_lim, 2))},
@@ -873,6 +903,7 @@ class MultiBrokerAccountClient:
                 return {
                     "success": True,
                     "entry_is_maker": True,
+                    "maker_frac": 1.0,
                     "partial_entry_lots": filled_lots,
                     "maker_lots": filled_lots,
                     "taker_lots": 0,
@@ -884,6 +915,7 @@ class MultiBrokerAccountClient:
         mkt_px = float(mkt_px_raw) if mkt_px_raw else float(ref_price)
         blended_px = ((filled_lots * fill_px_lim) + (rem_lots * mkt_px)) / float(int_lots)
         mkt_res["entry_is_maker"] = (filled_lots > 0 and rem_lots == 0)
+        mkt_res["maker_frac"] = round(filled_lots / float(int_lots), 4)
         mkt_res["maker_lots"] = filled_lots
         mkt_res["taker_lots"] = rem_lots
         if isinstance(mkt_res.get("result"), dict):
@@ -1676,6 +1708,7 @@ class UnifiedFloorHub:
         self.admin_password: str = ENV_CFG["ADMIN_PASSWORD"]
         self.inbound_webhook_token: str = ENV_CFG["INBOUND_WEBHOOK_TOKEN"] or secrets.token_urlsafe(24)
         self.active_sessions: Dict[str, float] = {}
+        self.login_failures: Dict[str, List[float]] = {}
         self.telegram: Dict[str, Any] = {
             "bot_token": ENV_CFG["TELEGRAM_BOT_TOKEN"],
             "chat_id": ENV_CFG["TELEGRAM_CHAT_ID"],
@@ -2468,23 +2501,30 @@ def compute_symbol_context(symbol: str, bar_ts: Optional[int] = None) -> Dict[st
             "from_live_1s": True,
         }
 
+    from_live_1s = False
     if b_l2 is not None:
         raw_r5 = float(b_l2.get("ratio", 1.0))
-        if symbol == "XAUTUSD" and b_l2.get("from_live_1s"):
-            # Matches _extend_gold_df 50% MBP-10 + 50% native CLV ratio calibration
-            l2_ratio = round(0.5 * raw_r5 + 0.5 * ratio_native_last, 4)
+        if b_l2.get("from_live_1s"):
+            # Exact 50% DOM snapshot + 50% native CLV ratio/imbalance calibration across all 3 assets
+            # (matches _extend_gold_df L168 and prepare_delta_eth_oct8_l2_data.py L387)
+            from_live_1s = True
+            dom_clamped = max(0.25, min(4.0, raw_r5))
+            l2_ratio = round(0.5 * dom_clamped + 0.5 * ratio_native_last, 4)
             l2_max = round(max(1.1, abs(l2_ratio) * 1.15), 3)
+            db_imb = round(0.5 * float(b_l2.get("imbalance", 0.0)) + 0.5 * (eff_bias_last * 0.45), 4)
         else:
             l2_ratio = round(raw_r5, 4)
             l2_max = round(float(b_l2.get("l2_max", max(1.1, abs(l2_ratio) * 1.15))), 3)
-        db_imb = round(float(b_l2.get("imbalance", 0.0)), 4)
+            db_imb = round(float(b_l2.get("imbalance", 0.0)), 4)
         spread = round(float(b_l2.get("spread", PAIR_SPECS[symbol]["default_spread"])), 3)
         l2_ts_val = float(ts_val)
     elif m.l2_depth.get("bids"):
         raw_r5 = float(m.l2_depth.get("ratio", 1.0))
-        l2_ratio = round(0.5 * raw_r5 + 0.5 * ratio_native_last, 4) if symbol == "XAUTUSD" else raw_r5
-        l2_max = round(max(1.1, abs(l2_ratio) * 1.15), 3) if symbol == "XAUTUSD" else float(m.l2_depth.get("l2_max", max(1.1, abs(l2_ratio) * 1.15)))
-        db_imb = float(m.l2_depth.get("imbalance", 0.0))
+        from_live_1s = True
+        dom_clamped = max(0.25, min(4.0, raw_r5))
+        l2_ratio = round(0.5 * dom_clamped + 0.5 * ratio_native_last, 4)
+        l2_max = round(max(1.1, abs(l2_ratio) * 1.15), 3)
+        db_imb = round(0.5 * float(m.l2_depth.get("imbalance", 0.0)) + 0.5 * (eff_bias_last * 0.45), 4)
         spread = float(m.l2_depth.get("spread", PAIR_SPECS[symbol]["default_spread"]))
         l2_ts_val = float(m.l2_depth.get("timestamp", 0.0))
     else:
@@ -2652,6 +2692,7 @@ def compute_symbol_context(symbol: str, bar_ts: Optional[int] = None) -> Dict[st
         "b_abs": b_abs_win, "s_abs": s_abs_win,
         "u_liq": u_liq, "l_liq": l_liq,
         "l2_ratio": l2_ratio, "l2_max": l2_max, "db_imb": db_imb, "spread": spread, "l2_ts": l2_ts_val,
+        "from_live_1s": from_live_1s,
         "l2_abs_bull": l2_abs_bull, "l2_abs_bear": l2_abs_bear, "vwap_z": vwap_z,
         "sh15": sh15, "sl15": sl15,
         "sh20": sh20, "sl20": sl20,
@@ -2804,14 +2845,17 @@ def _eval_gold_16_agents(side: str, initiator: str, tf: str, ctx: Dict[str, Any]
 
 def evaluate_gold_signal(ctx: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """
-    Evaluates XAUTUSD MERGE_1_VPS_EXACT_MASTER (Strictly Causal Mon-Fri Only):
-    - Engine A: MERGE_3_DAILY_32D_MEMORY_MASTER (11 Specialists + 6 Pods + Frozen dsa_pf + DAVID k-NN)
-    - Engine B (Fallback): 5m 4H Discount/Premium Judas Liquidity Sweep (CVD/Abs + L2)
-    - Decoupled 0.60x ATR SL (3.00 floor, 9.35 cap) + Decoupled 0.85x Exit Breathing Scale
+    Evaluates XAUTUSD MASTER_24H_ASIA_NY_PEAK (100% A-to-Z Backtest Parity):
+    - Priority 1 (FLOOR_16AG): 16-Agent / 11-Specialist / 6-Pod Floor (dsa_pf >= 1.05, DAVID >= 48%, Chop <= 65, CME hours)
+    - Priority 2 (JUDAS_4H): 5m 4H Discount/Premium Judas Liquidity Sweep (Parabolic Shield: block ADX>=48 & Chop<=30, CME hours)
+    - Priority 3 (24H_L2_PATTERN): Asia + NY Peak 24H_TREND_PB_L2 & 24H_2H_SWEEP_L2OF (London 07-12 UTC Muted)
+    - Exact 0.68x ATR SL [3.20-7.00] (0.80x on init_risk_pts) + 1.0x Exit Breathing Scale + 0.85R -> +0.45R Breakeven
     """
     est_hr, utc_hr, mins, dow = ctx["est_hr"], ctx["utc_hr"], ctx["mins"], ctx["dow"]
-    if dow == 5 or (dow == 6 and utc_hr < 22):
+    hm_utc = utc_hr * 60 + mins
+    if dow == 5 or (dow == 6 and utc_hr < 22) or (dow == 4 and hm_utc >= (20 * 60 + 55)):
         return None
+    cme_ok = cme_gold_entry_ok(dow, hm_utc)
 
     c, o, h, l = ctx["c"], ctx["o"], ctx["h"], ctx["l"]
     ema9, ema15, ema50, ema200 = ctx["ema9"], ctx["ema15"], ctx["ema50"], ctx["ema200"]
@@ -2837,7 +2881,7 @@ def evaluate_gold_signal(ctx: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
     candidates: List[Dict[str, Any]] = []
     david_cache: Dict[str, Tuple[float, float]] = {}
-    if dow < 5:
+    if dow < 5 and cme_ok:
         prime_hrs = est_hr in (2, 3, 4, 5, 8, 10, 11, 12, 18, 20, 21)
         base_gate = (not ctx["news_lock"]) and prime_hrs and (ctx["spread"] <= 0.65)
         rk_base = max(3.8, min(11.0, 1.25 * ctx["atr_5m"]))
@@ -3000,67 +3044,42 @@ def evaluate_gold_signal(ctx: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         cand["david_twins_pf"] = tw_pf
         verified_cands.append(cand)
 
-    R8_ELITE = {
-        "2:MAYA", "6:SOPHIA", "11:LIAM", "9:SAM",
-        "POD_MARCUS_SOPHIA", "POD_MAYA_SAM", "POD_MAYA_LIAM",
-    }
-    PRIO_HTF = [
-        "CHAMP_4_MTF_80WR_SNIPER",
-        "CHAMP_3_LOW_DD_ELITE",
-        "CHAMP_2_DAILY_100PCT_MEMORY",
-        "CHAMP_5_MTF_DAILY_SNIPER",
-        "CHAMP_1_MAX_PROFIT",
-        "CHAMP_6_HIGH_CADENCE_4TF",
-    ]
-
+    # Priority 1 (FLOOR_16AG): Exact combine_candidate_pool(floor_min_pf=1.05, floor_min_tw=48.0, max_chop=65.0)
     chosen_best = None
     chosen_votes: List[str] = []
     chosen_from = ""
-    best_vote_score = (-1, -1)
+    best_floor_score = (-1, -1.0, -1, -1)
 
-    for direc in ("LONG", "SHORT"):
-        d_cands = [x for x in verified_cands if x["direction"] == direc]
-        if not d_cands:
-            continue
-        d_cands.sort(key=lambda x: (-x["tf_rank"], -x["pb_prio"], -(1 if x["is_pod"] else 0), -x["dsa_pf"], x["orig_agent"]))
+    if chop <= 65.0:
+        for direc in ("LONG", "SHORT"):
+            d_cands = [x for x in verified_cands if x["direction"] == direc]
+            if not d_cands:
+                continue
+            d_cands.sort(
+                key=lambda x: (-x["tf_rank"], -x["dsa_pf"], -len(x["confirming_agents"]), -x["pb_prio"], x["orig_agent"])
+            )
+            best_d = d_cands[0]
+            if best_d["dsa_pf"] < 1.05 or best_d["david_twins_wr"] < 48.0:
+                continue
+            f_score = (best_d["tf_rank"], best_d["dsa_pf"], len(best_d["confirming_agents"]), len(d_cands))
+            if f_score > best_floor_score:
+                best_floor_score = f_score
+                chosen_best = best_d
+                chosen_votes = ["FLOOR_16AG"]
+                chosen_from = "FLOOR_16AG"
 
-        champ_matches: Dict[str, List[Dict[str, Any]]] = {}
-        for x in d_cands:
-            is_r9 = x["dsa_pf"] >= 1.05
-            is_r8 = (x["orig_agent"] in R8_ELITE) and (x["dsa_pf"] >= 1.25)
-            eff_wr = 54.0 if x["tf"] == "1m" else 48.0
-            eff_pf = 1.25 if x["tf"] == "1m" else 1.00
-            david_ok = (x["david_twins_wr"] >= eff_wr) and (x["david_twins_pf"] >= eff_pf)
-
-            if (x["tf"] in ("1m", "5m")) and is_r9:
-                champ_matches.setdefault("CHAMP_1_MAX_PROFIT", []).append(x)
-            if (x["tf"] in ("1m", "5m")) and is_r9 and david_ok:
-                champ_matches.setdefault("CHAMP_2_DAILY_100PCT_MEMORY", []).append(x)
-            if (x["tf"] in ("1m", "5m")) and is_r8 and david_ok:
-                champ_matches.setdefault("CHAMP_3_LOW_DD_ELITE", []).append(x)
-            if (x["tf"] in ("5m", "15m", "1h")) and is_r9:
-                champ_matches.setdefault("CHAMP_4_MTF_80WR_SNIPER", []).append(x)
-                champ_matches.setdefault("CHAMP_5_MTF_DAILY_SNIPER", []).append(x)
-            if is_r9:
-                champ_matches.setdefault("CHAMP_6_HIGH_CADENCE_4TF", []).append(x)
-
-        member_profiles = [cid for cid in PRIO_HTF if cid in champ_matches]
-        c4_15m = any(x["tf"] == "15m" for x in champ_matches.get("CHAMP_4_MTF_80WR_SNIPER", ()))
-        is_m3 = (len(member_profiles) >= 4) or c4_15m or ("CHAMP_2_DAILY_100PCT_MEMORY" in champ_matches)
-        if not is_m3:
-            continue
-
-        top_cid = member_profiles[0]
-        picked = champ_matches[top_cid][0]
-        cand_score = (len(member_profiles), picked["tf_rank"])
-        if cand_score > best_vote_score:
-            chosen_best = picked
-            chosen_votes = member_profiles
-            chosen_from = top_cid
-            best_vote_score = cand_score
-
-    # Engine B Fallback: 5m 4H Discount/Premium Liquidity Sweep Judas Trap (Mon-Fri, ADX<48 Parabolic Shield)
-    if chosen_best is None and dow < 5 and is_5m and (adx < 48.0) and (not ctx["news_lock"]) and (ctx["spread"] <= 0.65) and (est_hr not in (13, 14, 15, 16, 17)):
+    # Priority 2 (JUDAS_4H): 5m 4H Liquidity Sweep w/ Exact Parabolic Shield (block ONLY when ADX>=48 AND Chop<=30)
+    parabolic_judas_blocked = (adx >= 48.0) and (chop <= 30.0)
+    if (
+        chosen_best is None
+        and dow < 5
+        and cme_ok
+        and is_5m
+        and (not parabolic_judas_blocked)
+        and (not ctx["news_lock"])
+        and (ctx["spread"] <= 0.65)
+        and (est_hr not in (13, 14, 15, 16, 17))
+    ):
         rk_base = max(3.8, min(11.0, 1.25 * ctx["atr_5m"]))
         rm_l = (ctx["room_h240"] >= 1.10 * rk_base) or (ctx["room_h60"] >= 1.00 * rk_base)
         rm_s = (ctx["room_l240"] >= 1.10 * rk_base) or (ctx["room_l60"] >= 1.00 * rk_base)
@@ -3097,10 +3116,11 @@ def evaluate_gold_signal(ctx: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             chosen_votes = ["JUDAS_4H_SWEEP"]
             chosen_from = "L2_JUDAS_4H_SWEEP"
 
-    # Engine C (MASTER_24H_ASIA_NY_PEAK): Peak Asia + NY 24-Hour SL-Hunt L2 Patterns (London 07-12 UTC Muted)
+    # Priority 3 (MASTER_24H_ASIA_NY_PEAK): Peak Asia + NY 24-Hour SL-Hunt L2 Patterns (London 07-12 UTC & Fri>20:30 UTC Muted)
     spec_cds_top = ctx.get("specialist_cd_until") or {}
     cur_bar_ts_top = int(ctx.get("bar_ts", 0))
-    if chosen_best is None and (not ctx["news_lock"]) and (ctx["spread"] <= 0.65) and not (7 <= utc_hr < 13):
+    fri_late_lock = (dow == 4) and (hm_utc > (20 * 60 + 30))
+    if chosen_best is None and (not fri_late_lock) and (not ctx["news_lock"]) and (ctx["spread"] <= 0.65) and not (7 <= utc_hr < 13):
         rng_i = max(h - l, 0.10)
         is_b = (c > o) and ((c - o) >= 0.35 * rng_i)
         is_s = (c < o) and ((o - c) >= 0.35 * rng_i)
@@ -3143,19 +3163,26 @@ def evaluate_gold_signal(ctx: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if not chosen_best:
         return None
 
-    # MASTER_24H_ASIA_NY_PEAK SL Geometry: 0.68x ATR SL [3.20-7.00] + 0.85R Fast Breakeven
+    # Exact MASTER_24H_ASIA_NY_PEAK SL & Breathing Geometry (simulate_1mgc_causal L406-409):
+    # - 24H Patterns: init_risk_pts = clip(atr_1m * 2.5, 5.5, 11.0), exit_sd = init_risk_pts, sl_dist = tick(clip((init_risk_pts / 0.85) * 0.68, 3.2, 7.0))
+    # - Floor / Judas: init_risk_pts = clip(0.85 * orig_sl, 3.23, 9.35), exit_sd = init_risk_pts, sl_dist = tick(clip((init_risk_pts / 0.85) * 0.68, 3.2, 7.0))
     tf = chosen_best["tf"]
     if chosen_from in ("24H_TREND_PB_L2", "24H_2H_SWEEP_L2OF"):
-        orig_sl = max(5.5, min(11.0, ctx["atr_1m"] * 2.5))
+        base_sl = round(max(5.50, min(11.00, ctx["atr_1m"] * 2.5)), 2)
+    elif chosen_from == "L2_JUDAS_4H_SWEEP":
+        rk_j = max(3.80, min(11.00, 1.25 * ctx["atr_5m"]))
+        base_sl = round(max(3.23, min(9.35, 0.85 * rk_j)), 2)
     else:
-        orig_sl = max(3.8, min(11.0, chosen_best["sl_mult"] * ctx["atr_5m"]))
-    base_sl = round(max(3.23, min(9.35, 0.85 * orig_sl)), 2)
-    sl_dist = round(max(3.20, min(7.00, 0.68 * orig_sl)), 2)
+        orig_sl = max(3.80, min(11.00, chosen_best["sl_mult"] * ctx["atr_5m"]))
+        base_sl = round(max(3.23, min(9.35, 0.85 * orig_sl)), 2)
+
+    raw_sl_d = max(3.20, min(7.00, (base_sl / 0.85) * 0.68))
+    sl_dist = round(round(raw_sl_d * 10.0) / 10.0, 2)
     sl_tier = "GOLD_24H_0.68"
     exit_sd = base_sl
     sr_info = compute_sr_targets(c, exit_sd, chosen_best["direction"], ctx, max_wall_r=3.60)
     max_hold = 180 if tf in ("15m", "1h") else 120
-    v_cnt = 5 if chosen_from == "L2_JUDAS_4H_SWEEP" else len(chosen_votes)
+    v_cnt = 5 if chosen_from == "L2_JUDAS_4H_SWEEP" else (4 if chosen_from == "FLOOR_16AG" else len(chosen_votes))
 
     return {
         "symbol": "XAUTUSD",
@@ -3768,8 +3795,9 @@ def evaluate_eth_signal(ctx: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                 raw_hits.append({"orig_agent": pod_name, "initiator": pb_ag, "playbook": pb_st, "pb_prio": pb_pr, "direction": "SELL", "tf": tf_lbl, "tf_rank": tf_rk, "orig_sl_dist": raw_sl})
 
     has_live_l2 = bool(ctx.get("l2_ts", 0.0) > 0.0)
-    l2_ok_l = base_gate and sarah_l and (has_live_l2 or (vz >= 0.55))
-    l2_ok_s = base_gate and sarah_s and (has_live_l2 or (vz >= 0.55))
+    eth_l2_vol_ok = (vz >= 0.55) if bool(ctx.get("from_live_1s", False)) else (has_live_l2 or (vz >= 0.55))
+    l2_ok_l = base_gate and sarah_l and eth_l2_vol_ok
+    l2_ok_s = base_gate and sarah_s and eth_l2_vol_ok
     l2_agents = [
         ("L2_DELTA_SWEEP_TRAP", l2_ok_l and disc_l and (l_grab or (l <= sl20 * 1.0015)) and ((c > sl20) or (lw >= 0.25)) and ((db_imb >= 0.05) or (l2_r5 >= 1.10)) and (d5 > 0), l2_ok_s and prem_s and (u_grab or (h >= sh20 * 0.9985)) and ((c < sh20) or (uw >= 0.25)) and ((db_imb <= -0.05) or (l2_r5 <= 0.90)) and (d5 < 0)),
         ("L2_CVD_DIVERGENCE_REV", l2_ok_l and htf_bull and ctx["cvd_div_bull"] and (rpos60 <= 0.42) and ((lw >= 0.22) or b_mss) and ((db_imb >= 0.02) or (d5 > 0)), l2_ok_s and htf_bear and ctx["cvd_div_bear"] and (rpos60 >= 0.58) and ((uw >= 0.22) or s_mss) and ((db_imb <= -0.02) or (d5 < 0))),
@@ -4153,6 +4181,32 @@ class UnifiedStrategyEngine:
             for k in active_keys:
                 self.manage_position(k[0], symbol, mid_px, mid_px, mid_px, is_bar_close=False)
 
+    def _gold_daily_cap_ok(self, acct: MultiBrokerAccountClient, bar_ts: int) -> bool:
+        """Enforces MASTER_24H_ASIA_NY_PEAK max_daily_trades=9 and max_daily_loss_usd=$16.0 (scaled to account risk)."""
+        utc_day = datetime.fromtimestamp(int(bar_ts), tz=timezone.utc).strftime("%Y-%m-%d")
+        day_cnt = 0
+        day_net = 0.0
+        for tr in HUB.closed_trades:
+            if tr.get("symbol") != "XAUTUSD" or tr.get("account_id") != acct.id:
+                continue
+            tr_utc_d = str(tr.get("date_utc") or "")
+            if not tr_utc_d:
+                ent_ist = str(tr.get("entry_time_ist") or "")
+                if len(ent_ist) >= 16:
+                    try:
+                        dt_u = datetime.strptime(ent_ist[:16], "%Y-%m-%d %H:%M") - IST_OFFSET
+                        tr_utc_d = dt_u.strftime("%Y-%m-%d")
+                    except Exception:
+                        tr_utc_d = str(tr.get("date_ist") or "")
+            if tr_utc_d == utc_day:
+                day_cnt += 1
+                day_net += float(tr.get("net_pnl_usd") or 0.0)
+        if day_cnt >= GOLD_MAX_DAILY_TRADES:
+            return False
+        risk_scale = max(1.0, float(acct.risk_usd or 5.0) / 5.0) if acct.sizing_mode in ("RISK_USD", "MAX_RISK_USD") else 1.0
+        max_loss = GOLD_MAX_DAILY_LOSS_BASE_USD * risk_scale
+        return day_net > -max_loss
+
     def on_bar_close(self, symbol: str, bar: Dict[str, Any]):
         with HUB.lock:
             m = HUB.markets[symbol]
@@ -4170,13 +4224,14 @@ class UnifiedStrategyEngine:
             for k in active_keys:
                 self.manage_position(k[0], symbol, h_px, l_px, c_px, is_bar_close=True, ctx=ctx)
 
-            if not ctx or int(time.time()) < m.cooldown_until_ts:
+            if not ctx or (b_ts + 60) < m.cooldown_until_ts:
                 return
             flat_accounts = [
                 a for a in HUB.accounts
                 if a.mode != "PAUSED"
                 and a.get_pair_cfg(symbol).get("enabled", False)
                 and (a.id, symbol) not in HUB.open_positions
+                and (symbol != "XAUTUSD" or self._gold_daily_cap_ok(a, b_ts))
             ]
             if not flat_accounts:
                 return
@@ -4190,6 +4245,7 @@ class UnifiedStrategyEngine:
                 sig = evaluate_eth_signal(ctx)
 
             if sig:
+                sig["bar_ts"] = b_ts + 60
                 pat_cd_s = int(sig.get("pattern_cd_secs", 0) or 0)
                 if pat_cd_s > 0:
                     m.specialist_cd_until[f"{sig['orig_agent']}|{sig['tf']}"] = b_ts + pat_cd_s
@@ -4221,6 +4277,7 @@ class UnifiedStrategyEngine:
                 return
 
             entry_is_maker = False
+            maker_frac = 0.0
             if acct.broker_type == "DELTA":
                 acct.ensure_leverage(symbol)
                 res = acct.place_entry_order(symbol, direction, lots, ref_px)
@@ -4235,6 +4292,7 @@ class UnifiedStrategyEngine:
                     lots = int(res["partial_entry_lots"])
                     unit_qty = round(lots * PAIR_SPECS[symbol]["lot_size"], 5)
                 entry_is_maker = bool(res.get("entry_is_maker", False))
+                maker_frac = float(res.get("maker_frac", 1.0 if entry_is_maker else 0.0))
                 fill_raw = (res.get("result") or {}).get("average_fill_price") if isinstance(res.get("result"), dict) else None
                 fill_px = round(float(fill_raw), 2) if (fill_raw and float(fill_raw) > 0) else round(ref_px, 2)
                 role_tag = "MAKER" if entry_is_maker else "TAKER"
@@ -4304,10 +4362,14 @@ class UnifiedStrategyEngine:
                     tp_order_ids.append(oid)
 
             spec = PAIR_SPECS[symbol]
-            in_rate = spec["maker_fee"] if entry_is_maker else spec["taker_fee"]
+            in_rate = (maker_frac * spec["maker_fee"]) + ((1.0 - maker_frac) * spec["taker_fee"])
             fee_be_pts = (((in_rate + spec["taker_fee"]) * DELTA_GST_MULT * fill_px) + (0.05 * sl_dist)) if (acct.broker_type == "DELTA" and symbol == "XAUTUSD") else 0.0
-            entry_fee = self._est_fee(acct, symbol, unit_qty if acct.broker_type == "DELTA" else float(lots), fill_px, is_maker=entry_is_maker, sides=1)
+            if acct.broker_type == "DELTA":
+                entry_fee = round(unit_qty * fill_px * in_rate * DELTA_GST_MULT, 4)
+            else:
+                entry_fee = self._est_fee(acct, symbol, float(lots), fill_px, is_maker=entry_is_maker, sides=1)
 
+            ent_epoch = int(sig.get("bar_ts") or time.time())
             pos_obj: Dict[str, Any] = {
                 "id": int(time.time() * 1000) % 1000000,
                 "account_id": acct.id,
@@ -4316,6 +4378,7 @@ class UnifiedStrategyEngine:
                 "broker_symbol": b_sym,
                 "sizing_mode": acct.sizing_mode,
                 "entry_is_maker": entry_is_maker,
+                "maker_frac": maker_frac,
                 "point_value": float(pcfg["point_value"]),
                 "tick_size": float(pcfg["tick_size"]),
                 "symbol": symbol,
@@ -4331,6 +4394,7 @@ class UnifiedStrategyEngine:
                 "david_twins_pf": float(sig.get("david_twins_pf", 0.0)),
                 "eth_pre_sl_cut": bool(sig.get("eth_pre_sl_cut", False)),
                 "fast_24h_be": bool(sig.get("fast_24h_be", False)),
+                "pattern_cd_secs": int(sig.get("pattern_cd_secs", 0) or 0),
                 "outer_tp_r": float(sig.get("outer_tp_r", 0.0) or 0.0),
                 "sl_tier": sig["sl_tier"],
                 "entry_price": fill_px,
@@ -4348,9 +4412,10 @@ class UnifiedStrategyEngine:
                 "unit_qty": unit_qty,
                 "leverage": acct.leverage,
                 "margin_usd": margin_usd,
-                "entry_ts": int(time.time()),
-                "entry_time_ist": fmt_ist_datetime(),
-                "date_ist": fmt_ist_date(),
+                "entry_ts": ent_epoch,
+                "entry_time_ist": fmt_ist_datetime(ent_epoch),
+                "date_ist": fmt_ist_date(ent_epoch),
+                "date_utc": datetime.fromtimestamp(ent_epoch, tz=timezone.utc).strftime("%Y-%m-%d"),
                 "hold_mins": 0,
                 "max_hold_mins": sig["max_hold_mins"],
                 "peak_fav": 0.0,
@@ -4371,7 +4436,8 @@ class UnifiedStrategyEngine:
                 "exchange_sl_price": None,
                 "sl_order_lots": lots,
                 "tp_order_ids": tp_order_ids,
-                **sr_info,
+                "sr1h": float(sr_info.get("sr1h", 1.0)),
+                "sr_walls": list(sr_info.get("sr_walls", [])),
             }
 
             if acct.broker_type == "DELTA":
@@ -4481,6 +4547,34 @@ class UnifiedStrategyEngine:
 
         if acct.broker_type == "DELTA":
             acct.sync_exchange_sl(symbol, pos["direction"], pos["lots"], pos["cur_sl"], pos)
+            # Ensure remaining resting Maker TP tranches never exceed remaining open position lots
+            if acct.is_live_authenticated and pos.get("active_partials"):
+                rem_cap = int(round(float(pos["lots"])))
+                pid = PAIR_SPECS[symbol]["product_id"]
+                new_tp_ids = []
+                for ap in pos["active_partials"]:
+                    if ap.get("done"):
+                        continue
+                    ap_lots = int(round(float(ap.get("lots", 0))))
+                    old_oid = ap.get("order_id")
+                    if rem_cap <= 1 or ap_lots >= rem_cap:
+                        if old_oid:
+                            acct.request("DELETE", "/v2/orders", {"id": old_oid, "product_id": pid}, tag=f"TRIM_TP_{symbol}")
+                        ap["order_id"] = None
+                        if rem_cap <= 1:
+                            ap["done"] = True
+                        else:
+                            ap["lots"] = max(1, rem_cap - 1)
+                            rem_cap -= int(ap["lots"])
+                            new_oid = acct.place_maker_tp_order(symbol, pos["direction"], ap["lots"], float(ap["px"]))
+                            ap["order_id"] = new_oid
+                            if new_oid:
+                                new_tp_ids.append(new_oid)
+                    else:
+                        rem_cap -= ap_lots
+                        if old_oid:
+                            new_tp_ids.append(old_oid)
+                pos["tp_order_ids"] = new_tp_ids
         else:
             trail_offset = s_mult * (float(pos["cur_sl"]) - float(pos["entry_price"]))
             acct.dispatch_broker_action("MODIFY_SL", symbol, pos["direction"], float(pos["lots"]), fill_px, pos["sl_dist"], float(pos.get("tp_dist", 0.0)), trail_offset=trail_offset, reason=tag)
@@ -4503,7 +4597,9 @@ class UnifiedStrategyEngine:
             return
         spec = PAIR_SPECS[symbol]
 
-        now_ts = int(time.time())
+        now_ts = (int(ctx["bar_ts"]) + 60) if (is_bar_close and ctx and ctx.get("bar_ts")) else int(time.time())
+        bar_check_ts = int(ctx["bar_ts"]) if (is_bar_close and ctx and ctx.get("bar_ts")) else now_ts
+        c_ts_arg = now_ts if (is_bar_close and ctx and ctx.get("bar_ts")) else None
         pos["hold_mins"] = max(0, int((now_ts - pos["entry_ts"]) // 60))
         is_long = pos["direction"] == "LONG"
         s_mult = 1.0 if is_long else -1.0
@@ -4542,7 +4638,7 @@ class UnifiedStrategyEngine:
         # 1. Active 1-Second Failsafe Stop-Loss / Trailing-Stop Cut
         stop_hit = (l_px <= cur_sl) if is_long else (h_px >= cur_sl)
         if stop_hit:
-            self.close_position(acct, pos, cur_sl, pos.get("stage_reason") or "STOP_LOSS")
+            self.close_position(acct, pos, cur_sl, pos.get("stage_reason") or "STOP_LOSS", close_ts=c_ts_arg)
             return
 
         # 2. Multi-TP Partial Limit Fills
@@ -4557,7 +4653,7 @@ class UnifiedStrategyEngine:
                 p["done"] = True
                 take_l = min(float(p["lots"]), float(pos["lots"]))
                 if take_l >= float(pos["lots"]):
-                    self.close_position(acct, pos, p["px"], p["name"], is_maker=True)
+                    self.close_position(acct, pos, p["px"], p["name"], is_maker=True, close_ts=c_ts_arg)
                     return
                 self._record_partial_scale_out(acct, pos, take_l, p["px"], spec["maker_fee"], p["name"])
                 if p.get("stop_r") is not None:
@@ -4575,8 +4671,18 @@ class UnifiedStrategyEngine:
                 tp_px = float(pos["tp_price"])
                 if tp_px > 0 and ((is_long and h_px >= tp_px) or ((not is_long) and l_px <= tp_px)):
                     tp_tag = "TP2_RUNNER" if pos.get("outer_tp_r", 0.0) > 0 else "SR_CEILING_TP"
-                    self.close_position(acct, pos, tp_px, tp_tag, is_maker=True)
+                    self.close_position(acct, pos, tp_px, tp_tag, is_maker=True, close_ts=c_ts_arg)
                     return
+
+        # 3B. Exact Friday 20:55 UTC CME Gold Weekend Flatten (backtest_gold_prop_accounts.py L454)
+        if symbol == "XAUTUSD":
+            dt_now_u = datetime.fromtimestamp(bar_check_ts, tz=timezone.utc)
+            if dt_now_u.weekday() == 4 and (dt_now_u.hour * 60 + dt_now_u.minute) >= (20 * 60 + 55):
+                self.close_position(acct, pos, round(c_px, 2), "FRIDAY_PROP_FLATTEN", close_ts=c_ts_arg)
+                return
+
+        # 3C. Exact 24H_BTC_TREND_PB_KZ Lifecycle (sim_btc_24h_pattern_trades L124-130: 0.85R->0.35R BE + 1.50R 0.58*peak_fav Trail, NO Stall Lock)
+        is_btc_24h_kz = (symbol == "BTCUSD" and pos.get("setup_agent") == "24H_BTC_TREND_PB_KZ")
 
         sr_walls = pos.get("sr_walls") or []
         sr1h = float(pos.get("sr1h", 1.0))
@@ -4699,16 +4805,16 @@ class UnifiedStrategyEngine:
                             self.close_position(acct, pos, round(c_px, 2), "REVERSAL_PROFIT_LOCK")
                             return
 
-        # 6. Pillar 3A: Smart Stall Lock & Fee-Positive Breathing Floor (Strictly Bar Close Only)
+        # 6. Pillar 3A: Smart Stall Lock & Fee-Positive Breathing Floor (Strictly Bar Close Only; skipped on 24H_BTC_TREND_PB_KZ)
         stall_trig = 0.54 if symbol == "XAUTUSD" else 0.65
         stall_bars = 6 if symbol == "XAUTUSD" else 8
         stall_lock_r = 0.33 if symbol == "XAUTUSD" else 0.35
-        if is_bar_close and ctx and pos["stage"] <= 1 and mfe_r >= stall_trig:
+        if (not is_btc_24h_kz) and is_bar_close and ctx and pos["stage"] <= 1 and mfe_r >= stall_trig:
             stalled = (pos["hold_mins"] - pos["peak_bar"]) >= stall_bars
             flow_flip = (exit_smss and ctx["d5"] < 0) if is_long else (exit_bmss and ctx["d5"] > 0)
             ema15_lost = (c_px < ctx["ema15"]) if is_long else (c_px > ctx["ema15"])
             if flow_flip or (stalled and ema15_lost):
-                lock_dist = max(stall_lock_r * exit_sd, pos.get("fee_be_pts", 0.0))
+                lock_dist = max(stall_lock_r * exit_sd, max(0.35, pos.get("fee_be_pts", 0.0)) if symbol == "XAUTUSD" else pos.get("fee_be_pts", 0.0))
                 lock_px = round(e_px + s_mult * lock_dist, 2)
                 if (c_px >= lock_px and lock_px > pos["cur_sl"]) if is_long else (c_px <= lock_px and lock_px < pos["cur_sl"]):
                     pos["cur_sl"] = lock_px
@@ -4719,7 +4825,7 @@ class UnifiedStrategyEngine:
                     sl_changed = True
             elif symbol == "XAUTUSD" and stalled and (not ema15_lost) and (not pos.get("stall_locked")):
                 breath_r = min(0.40, max(0.12, mfe_r - 0.52))
-                lock_dist = max(breath_r * exit_sd, pos.get("fee_be_pts", 0.0))
+                lock_dist = max(breath_r * exit_sd, max(0.35, pos.get("fee_be_pts", 0.0)))
                 lock_px = round(e_px + s_mult * lock_dist, 2)
                 if (c_px >= lock_px and lock_px > pos["cur_sl"]) if is_long else (c_px <= lock_px and lock_px < pos["cur_sl"]):
                     pos["cur_sl"] = lock_px
@@ -4728,14 +4834,15 @@ class UnifiedStrategyEngine:
                     pos["stage_reason"] = "CONTINUOUS_RATCHET_TRAIL"
                     sl_changed = True
 
-        # 7. Pillar 3B: Breakeven Lock (0.85R Fast BE on Gold & 24H BTC Pattern)
-        if pos.get("fast_24h_be"):
+        # 7. Pillar 3B: Breakeven Lock (0.85R -> +0.45R on Gold MASTER_24H_ASIA_NY_PEAK; 0.85R -> +0.35R on 24H BTC Pattern)
+        if pos.get("fast_24h_be") or is_btc_24h_kz:
             be_trig, be_lock = 0.85, 0.35
         else:
             be_trig = 0.85 if symbol == "XAUTUSD" else (1.10 if symbol == "BTCUSD" else 1.15)
-            be_lock = 0.35 if symbol == "XAUTUSD" else (0.40 if symbol == "BTCUSD" else 0.42)
+            be_lock = 0.45 if symbol == "XAUTUSD" else (0.40 if symbol == "BTCUSD" else 0.42)
         if pos["stage"] <= 1 and mfe_r >= be_trig:
-            be_px = round(e_px + s_mult * be_lock * exit_sd, 2)
+            be_dist = max(be_lock * exit_sd, max(0.35, pos.get("fee_be_pts", 0.0))) if symbol == "XAUTUSD" else (be_lock * exit_sd)
+            be_px = (round((e_px + s_mult * be_dist) * 2.0) / 2.0) if is_btc_24h_kz else round(e_px + s_mult * be_dist, 2)
             if (be_px > pos["cur_sl"] and be_px < c_px) if is_long else (be_px < pos["cur_sl"] and be_px > c_px):
                 pos["cur_sl"] = be_px
                 pos["sl_price"] = be_px
@@ -4744,36 +4851,47 @@ class UnifiedStrategyEngine:
             pos["stage"] = 2
             pos["stall_locked"] = False
 
-        # 8. Pillar 3C: Continuous S/R-Aware Ratchet Trailing SL + Swing Floor
-        r_trig = 1.10 if symbol == "XAUTUSD" else (1.40 if symbol == "BTCUSD" else 1.35)
-        if mfe_r >= r_trig:
-            trail_ctx = ctx or HUB.markets[symbol].last_ctx
-            in_sr = bool(trail_ctx and ((trail_ctx["rpos60"] >= 0.88) if is_long else (trail_ctx["rpos60"] <= 0.12))) or any(0.92 * w <= mfe_r <= 1.05 * w for w in sr_walls)
-            if symbol == "XAUTUSD":
-                keep_pct = 0.72 if in_sr else 0.62
-                floor_r = 0.45
-            elif symbol == "BTCUSD":
-                keep_pct = 0.65 if in_sr else 0.55
-                floor_r = 0.40
-            else:
-                keep_pct = 0.62 if in_sr else 0.52
-                floor_r = 0.40
-            ratchet_r = max(floor_r, mfe_r * keep_pct)
-            cand_sl = e_px + s_mult * ratchet_r * exit_sd
-            if trail_ctx and mfe_r >= (1.50 if symbol == "XAUTUSD" else 1.60):
+        # 8. Pillar 3C: Continuous S/R-Aware Ratchet Trailing SL + Swing Floor (or Exact 1.50R 0.58*peak_fav on 24H_BTC_TREND_PB_KZ)
+        if is_btc_24h_kz:
+            if mfe_r >= 1.50:
+                cand_sl = round((e_px + s_mult * (0.58 * pos["peak_fav"])) * 2.0) / 2.0
+                if (cand_sl > pos["cur_sl"] and cand_sl < c_px) if is_long else (cand_sl < pos["cur_sl"] and cand_sl > c_px):
+                    pos["cur_sl"] = cand_sl
+                    pos["sl_price"] = cand_sl
+                    pos["stage"] = 4
+                    pos["stall_locked"] = False
+                    pos["stage_reason"] = "TRAILING_RUNNER"
+                    sl_changed = True
+        else:
+            r_trig = 1.10 if symbol == "XAUTUSD" else (1.40 if symbol == "BTCUSD" else 1.35)
+            if mfe_r >= r_trig:
+                trail_ctx = ctx or HUB.markets[symbol].last_ctx
+                in_sr = bool(trail_ctx and ((trail_ctx["rpos60"] >= 0.88) if is_long else (trail_ctx["rpos60"] <= 0.12))) or any(0.92 * w <= mfe_r <= 1.05 * w for w in sr_walls)
                 if symbol == "XAUTUSD":
-                    sw_px = (trail_ctx["swing_12_low"] - 0.15 * exit_sd) if is_long else (trail_ctx["swing_12_high"] + 0.15 * exit_sd)
+                    keep_pct = 0.72 if in_sr else 0.62
+                    floor_r = 0.45
+                elif symbol == "BTCUSD":
+                    keep_pct = 0.65 if in_sr else 0.55
+                    floor_r = 0.40
                 else:
-                    sw_px = (trail_ctx["swing_20_low"] - 0.18 * exit_sd) if is_long else (trail_ctx["swing_20_high"] + 0.18 * exit_sd)
-                cand_sl = max(cand_sl, sw_px) if is_long else min(cand_sl, sw_px)
-            cand_sl = round(cand_sl, 2)
-            if (cand_sl > pos["cur_sl"] and cand_sl < c_px) if is_long else (cand_sl < pos["cur_sl"] and cand_sl > c_px):
-                pos["cur_sl"] = cand_sl
-                pos["sl_price"] = cand_sl
-                pos["stage"] = 4
-                pos["stall_locked"] = False
-                pos["stage_reason"] = "CONTINUOUS_RATCHET_TRAIL" if symbol == "XAUTUSD" else "RATCHET_TRAIL"
-                sl_changed = True
+                    keep_pct = 0.62 if in_sr else 0.52
+                    floor_r = 0.40
+                ratchet_r = max(floor_r, mfe_r * keep_pct)
+                cand_sl = e_px + s_mult * ratchet_r * exit_sd
+                if trail_ctx and mfe_r >= (1.50 if symbol == "XAUTUSD" else 1.60):
+                    if symbol == "XAUTUSD":
+                        sw_px = (trail_ctx["swing_12_low"] - 0.15 * exit_sd) if is_long else (trail_ctx["swing_12_high"] + 0.15 * exit_sd)
+                    else:
+                        sw_px = (trail_ctx["swing_20_low"] - 0.18 * exit_sd) if is_long else (trail_ctx["swing_20_high"] + 0.18 * exit_sd)
+                    cand_sl = max(cand_sl, sw_px) if is_long else min(cand_sl, sw_px)
+                cand_sl = round(cand_sl, 2)
+                if (cand_sl > pos["cur_sl"] and cand_sl < c_px) if is_long else (cand_sl < pos["cur_sl"] and cand_sl > c_px):
+                    pos["cur_sl"] = cand_sl
+                    pos["sl_price"] = cand_sl
+                    pos["stage"] = 4
+                    pos["stall_locked"] = False
+                    pos["stage_reason"] = "CONTINUOUS_RATCHET_TRAIL" if symbol == "XAUTUSD" else "RATCHET_TRAIL"
+                    sl_changed = True
 
         if sl_changed:
             if acct.broker_type == "DELTA":
@@ -4823,13 +4941,13 @@ class UnifiedStrategyEngine:
 
         # 9. Time Cycle Exit
         if pos["hold_mins"] >= int(pos.get("max_hold_mins", 270)):
-            self.close_position(acct, pos, round(c_px, 2), f"TIME_{pos.get('max_hold_mins', 270)}M")
+            self.close_position(acct, pos, round(c_px, 2), f"TIME_{pos.get('max_hold_mins', 270)}M", close_ts=c_ts_arg)
 
-    def close_position(self, acct: MultiBrokerAccountClient, pos: Dict[str, Any], exit_px: float, reason: str, is_maker: bool = False, already_flat_on_exchange: bool = False):
+    def close_position(self, acct: MultiBrokerAccountClient, pos: Dict[str, Any], exit_px: float, reason: str, is_maker: bool = False, already_flat_on_exchange: bool = False, close_ts: Optional[int] = None):
         symbol = pos["symbol"]
         key = (acct.id, symbol)
-        now_ts = int(time.time())
-        if now_ts - pos.get("last_close_attempt_ts", 0) < 4:
+        now_ts = int(close_ts) if close_ts is not None else int(time.time())
+        if close_ts is None and (now_ts - pos.get("last_close_attempt_ts", 0) < 4):
             return
         pos["last_close_attempt_ts"] = now_ts
 
@@ -4913,9 +5031,10 @@ class UnifiedStrategyEngine:
             "net_pnl_usd": net_usd,
             "r_multiple": r_mult,
             "hold_mins": int(pos.get("hold_mins", 0)),
-            "date_ist": fmt_ist_date(),
-            "entry_time_ist": pos.get("entry_time_ist", fmt_ist_datetime()),
-            "exit_time_ist": fmt_ist_datetime(),
+            "date_ist": fmt_ist_date(now_ts),
+            "date_utc": pos.get("date_utc") or datetime.fromtimestamp(now_ts, tz=timezone.utc).strftime("%Y-%m-%d"),
+            "entry_time_ist": pos.get("entry_time_ist", fmt_ist_datetime(now_ts)),
+            "exit_time_ist": fmt_ist_datetime(now_ts),
             "exit_reason": full_reason,
         }
 
@@ -4935,18 +5054,20 @@ class UnifiedStrategyEngine:
             if is_primary_acct:
                 orig_ag = str(pos.get("orig_agent") or pos.get("setup_agent") or "")
                 tf_lbl = str(pos.get("tf") or "5m")
-                spec_cd = int(SPECIALIST_COOLDOWN_SECS.get(symbol, {}).get(tf_lbl, 0))
-                if orig_ag and spec_cd > 0 and orig_ag != "INBOUND_WEBHOOK":
+                pat_cd_override = int(pos.get("pattern_cd_secs", 0) or 0)
+                spec_cd = pat_cd_override if pat_cd_override > 0 else int(SPECIALIST_COOLDOWN_SECS.get(symbol, {}).get(tf_lbl, 0))
+                bar_base_ts = (now_ts - 60) if close_ts is not None else now_ts
+                if orig_ag and spec_cd > 0 and orig_ag not in ("INBOUND_WEBHOOK", "ADMIN_MANUAL"):
                     cd_key = f"{orig_ag}|{tf_lbl}"
                     HUB.markets[symbol].specialist_cd_until[cd_key] = max(
                         int(HUB.markets[symbol].specialist_cd_until.get(cd_key, 0)),
-                        int(time.time()) + spec_cd,
+                        bar_base_ts + spec_cd,
                     )
                 if net_usd < 0:
                     cd_secs = int(PAIR_SPECS[symbol].get("post_loss_cd_secs", 0))
                     if cd_secs > 0:
                         HUB.markets[symbol].cooldown_until_ts = max(
-                            HUB.markets[symbol].cooldown_until_ts, int(time.time()) + cd_secs
+                            HUB.markets[symbol].cooldown_until_ts, now_ts + cd_secs
                         )
 
         print(
@@ -5620,17 +5741,38 @@ class UnifiedJournalHTTPHandler(SimpleHTTPRequestHandler):
 
         if path == "/api/auth/login":
             pwd = str(body.get("password", ""))
+            client_ip = str(self.client_address[0] if self.client_address else "unknown")
             with HUB.lock:
+                now_f = time.time()
+                recent_fails = [t for t in HUB.login_failures.get(client_ip, []) if now_f - t < 60.0]
+                if len(recent_fails) >= 8:
+                    HUB.login_failures[client_ip] = recent_fails
+                    self._send_json({"success": False, "error": "Too many login attempts. Wait 60 seconds."}, code=429)
+                    return
                 if hmac.compare_digest(pwd, HUB.admin_password):
+                    HUB.login_failures.pop(client_ip, None)
                     tok = secrets.token_urlsafe(32)
-                    HUB.active_sessions[tok] = time.time() + 86400 * 7
+                    HUB.active_sessions[tok] = now_f + 86400 * 7
                     cookie = f"syndicate_admin_token={tok}; HttpOnly; Path=/; Max-Age=604800; SameSite=Lax"
                     self._send_json({"success": True}, extra_headers={"Set-Cookie": cookie})
                     return
+                recent_fails.append(now_f)
+                HUB.login_failures[client_ip] = recent_fails
             self._send_json({"success": False, "error": "Invalid admin password"}, code=401)
             return
 
         if path == "/api/auth/logout":
+            cookie_hdr = self.headers.get("Cookie", "")
+            if cookie_hdr:
+                c_jar = SimpleCookie()
+                try:
+                    c_jar.load(cookie_hdr)
+                    morsel = c_jar.get("syndicate_admin_token")
+                    if morsel:
+                        with HUB.lock:
+                            HUB.active_sessions.pop(morsel.value, None)
+                except Exception:
+                    pass
             cookie = "syndicate_admin_token=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax"
             self._send_json({"success": True}, extra_headers={"Set-Cookie": cookie})
             return
@@ -5723,6 +5865,7 @@ class UnifiedJournalHTTPHandler(SimpleHTTPRequestHandler):
                     "sl_tier": "WEBHOOK_SIGNAL",
                     "max_hold_mins": int(body.get("max_hold_mins") or 240),
                     "partials_spec": [],
+                    "outer_tp_r": round(tp_dist / max(sl_dist, 1e-6), 4) if tp_dist > 0 else 0.0,
                     "sr_info": {
                         "tp_price": round(ref_px + (tp_dist if direction == "LONG" else -tp_dist), 2),
                         "tp_dist": tp_dist,
@@ -5846,6 +5989,7 @@ class UnifiedJournalHTTPHandler(SimpleHTTPRequestHandler):
                     "sl_tier": "MANUAL_SIGNAL",
                     "max_hold_mins": int(body.get("max_hold_mins") or 240),
                     "partials_spec": [],
+                    "outer_tp_r": round(tp_dist / max(sl_dist, 1e-6), 4) if tp_dist > 0 else 0.0,
                     "sr_info": {
                         "tp_price": round(ref_px + (tp_dist if direction == "LONG" else -tp_dist), 2),
                         "tp_dist": tp_dist,
@@ -5964,6 +6108,10 @@ class UnifiedJournalHTTPHandler(SimpleHTTPRequestHandler):
                     for a in HUB.accounts:
                         a.is_default = False
                 body["id"] = acct_id
+                if existing:
+                    if not bool(body.get("balance_edited", False)):
+                        body.pop("wallet_balance_usd", None)
+                        body.pop("free_margin_usd", None)
                 updated_client = _build_account_from_payload(body, existing=existing)
                 if updated_client.broker_type == "DELTA":
                     updated_client.fetch_balance(force=True)
@@ -6120,10 +6268,10 @@ if __name__ == "__main__":
 
     print("=" * 78)
     print(f"  🏛️ TRADING TEAMS — MULTI-BROKER 3-ASSET LIVE ENGINE (PORT {ENV_CFG['PORT']})")
-    print("  Strategy: MERGED 👑 #1 VPS-EXACT 3-Strategy Master (Gold + BTC + ETH)")
+    print("  Strategy: FINAL VERIFIED L2+24H 3-Strategy Master (Gold + BTC + ETH)")
     print("  Public  : Default DELTA Account Only (Secondary Accounts Admin-Login Only)")
-    print("  Streams : 24,000-Bar 1m RAM + 1m Mean-L2 Entry + 1s Spread-Guarded Exits")
-    print("  Isolate : Ports 5050, 5055, and 5056 remain 100% untouched")
+    print("  Streams : 24,000-Bar 1m RAM + Calibrated 1m Mean-L2 + 1s Spread-Guarded Exits")
+    print("  Isolate : All other VPS ports remain 100% untouched")
     print("=" * 78)
     while True:
         time.sleep(1.0)

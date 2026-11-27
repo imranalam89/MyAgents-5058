@@ -2,7 +2,7 @@
 # ==============================================================================
 # 🏛️ AGENTS TEAM 5058 — MULTI-BROKER 3-ASSET LIVE ENGINE (GOLD + BTC + ETH)
 # Target Host : Hostinger VPS (Dedicated Port 5058 ONLY)
-# Isolation   : Ports 5050, 5055, 5056 & 5058 and their services are 100% UNTOUCHED
+# Isolation   : All other VPS ports and services remain 100% UNTOUCHED
 # Public View : Default DELTA Account Only (Tradovate/Webhook/MT5 Admin-Only)
 # ==============================================================================
 
@@ -11,7 +11,7 @@ set -e
 echo "=================================================================="
 echo "  🏛️ AGENTS TEAM 5058 — ISOLATED HOSTINGER VPS DEPLOYMENT        "
 echo "  Engine  : 1m Mean-L2 Closed-Candle Entry + 1s Spread-Guarded Exit"
-echo "  Port    : 5058 ONLY (Ports 5050, 5055, 5056 & 5058 100% untouched)    "
+echo "  Port    : 5058 ONLY (All other VPS ports 100% untouched)        "
 echo "=================================================================="
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -67,7 +67,7 @@ Environment=PYTHONUNBUFFERED=1
 WantedBy=multi-user.target
 EOF
 
-# 5. Open Firewall Port 5058 ONLY (never touches 5050, 5055, 5056, or 5058)
+# 5. Open Firewall Port 5058 ONLY (never touches any other port)
 echo "🛡️ Step 5: Allowing TCP Port 5058 in firewall..."
 if command -v ufw &>/dev/null; then
     ufw allow 5058/tcp 2>/dev/null || true
@@ -100,5 +100,5 @@ echo "  🧠 16-Agent Architecture: http://${VPS_IP}:5058/agents"
 echo "  🤖 Service Status       : systemctl status agents_team_5058"
 echo "  📋 Live Engine Logs     : journalctl -u agents_team_5058 -f"
 echo "  🔒 Public Privacy       : Default DELTA Account Only"
-echo "  🛡️ Ports 5050/5055/5056/5058 : 100% UNTOUCHED"
+echo "  🛡️ Other VPS Ports      : 100% UNTOUCHED"
 echo "=================================================================="
